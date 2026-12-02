@@ -39,7 +39,13 @@ const transcript: Entry[] = fs.existsSync(transcriptFile)
 let mounted = true;
 let currentTurn: string | null = null;
 let shuttingDown = false;
-const streams = new Set<ReturnType<typeof openSse>>();
+type SseStream = ReturnType<typeof openSse>;
+const streams = new Set<SseStream>();
+
+/** Every event of each recent turn, so a listener that connects late still gets all of them. */
+type TurnLog = { events: { event: string; data: unknown }[]; ended: boolean; listeners: Set<SseStream> };
+const turnLogs = new Map<string, TurnLog>();
+const keepTurnLogs = 100;
 
 // ------------------------------------------------------------------ the API
 
@@ -47,6 +53,7 @@ new Router()
   .on("GET", "/health", () => health())
   .on("POST", "/api/prompt", ({ body }) => prompt(body.messageId, body.text))
   .on("GET", "/api/events", ({ res }) => streamEvents(res))
+  .on("GET", "/api/turns/:messageId/events", ({ params, res }) => streamTurn(params.messageId, res))
   .on("POST", "/api/shutdown", () => shutdown())
   .listen(Number(process.env.PORT))
   .then(() => log.info(`agent up, disk mounted, ${transcript.length} transcript entries`, sandboxId));
@@ -90,6 +97,19 @@ function streamEvents(res: Parameters<typeof openSse>[0]) {
   const stream = openSse(res);
   stream.send("snapshot", { sandboxId, transcript, currentTurn });
   streams.add(stream);
+}
+
+/**
+ * SSE for one prompt: the turn's events so far, then the rest as they happen, ending with
+ * `turn.ended`. A listener may connect before the prompt arrives, or after the turn is over.
+ */
+function streamTurn(messageId: string, res: Parameters<typeof openSse>[0]) {
+  const stream = openSse(res);
+  const log = turnLog(messageId);
+  for (const { event, data } of log.events) stream.send(event, data);
+  if (log.ended) return stream.end();
+  log.listeners.add(stream);
+  res.on("close", () => log.listeners.delete(stream));
 }
 
 /** Graceful shutdown hook: stop taking prompts, flush, unmount. */
@@ -188,8 +208,30 @@ function append(entry: Entry) {
   fs.appendFileSync(transcriptFile, JSON.stringify(entry) + "\n");
 }
 
-function broadcast(event: string, data: unknown) {
+function broadcast(event: string, data: { messageId?: string; [field: string]: unknown }) {
   for (const s of streams) s.closed() ? streams.delete(s) : s.send(event, data);
+  if (data.messageId) recordTurnEvent(data.messageId, event, data);
+}
+
+/** Add the event to its turn's log and pass it to the turn's listeners; end them at turn end. */
+function recordTurnEvent(messageId: string, event: string, data: unknown) {
+  const log = turnLog(messageId);
+  log.events.push({ event, data });
+  for (const s of log.listeners) s.send(event, data);
+  if (event !== "turn.ended") return;
+  log.ended = true;
+  for (const s of log.listeners) s.end();
+  log.listeners.clear();
+}
+
+/** The turn's log, created on first use. Only the most recent turns are kept. */
+function turnLog(messageId: string): TurnLog {
+  let log = turnLogs.get(messageId);
+  if (log) return log;
+  log = { events: [], ended: false, listeners: new Set() };
+  turnLogs.set(messageId, log);
+  if (turnLogs.size > keepTurnLogs) turnLogs.delete(turnLogs.keys().next().value!);
+  return log;
 }
 
 function findTurnEnd(messageId: string) {

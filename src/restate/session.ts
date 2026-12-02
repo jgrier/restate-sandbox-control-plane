@@ -3,7 +3,7 @@
 // A session owns one disk for its whole life and at most one live sandbox at a time. It
 // finds or starts that sandbox, hands prompts to the agent inside it, tracks the turn in
 // flight, and receives every lifecycle event. None of its handlers wait for a turn to finish
-// (Conversation does that), so stop, delete and events always get through promptly.
+// (Conversation does that), so delete and lifecycle events always get through promptly.
 
 import * as restate from "@restatedev/restate-sdk";
 import { agent, type Prompt, type PromptReply } from "../clients/agent.js";
@@ -19,13 +19,13 @@ type SessionState = {
   ownerId: string;
   diskId: string;
   sandboxId: string; // the current or most recent sandbox
-  generation: number; // bumped by stop and delete, so prompts sent earlier are rejected
+  agentUrl: string; // where the current sandbox's agent listens; cleared once that sandbox is gone
   currentTurn: Turn;
 };
 
 type Ctx = restate.ObjectContext<SessionState>;
 type LiveSandbox = { sandboxId: string; agentUrl: string };
-type PromptRequest = Prompt & { turnToken: string; generation: number };
+type PromptRequest = Prompt & { turnToken: string };
 
 /** How a turn ends, as reported to the awakeable Conversation is waiting on. */
 export type TurnOutcome = { status: "completed" } | { status: "aborted"; reason: string };
@@ -64,7 +64,7 @@ export const Session = restate.object({
      * the session can't take it, 503 if no VM would take it). Doesn't wait for the turn.
      */
     deliverPrompt: async (ctx: Ctx, req: PromptRequest): Promise<DeliverReply> => {
-      await requireAcceptsPrompts(ctx, req.generation);
+      await requireAcceptsPrompts(ctx);
 
       for (let attempt = 1; attempt <= maxDeliveryAttempts; attempt++) {
         const sandbox = await liveSandbox(ctx);
@@ -90,13 +90,6 @@ export const Session = restate.object({
       else await onSandboxStopped(ctx, event);
     },
 
-    /** Stop the session's sandbox and reject prompts sent before now. The next prompt wakes it again. */
-    stop: async (ctx: Ctx) => {
-      await rejectPromptsSentBeforeNow(ctx);
-      await stopSandbox(ctx, "stopped");
-      ctx.console.info("session stopped");
-    },
-
     /** Throw the current sandbox away, e.g. because its agent got stuck. Queued prompts carry on. */
     discardSandbox: async (ctx: Ctx, req: { reason: string }) => {
       ctx.console.warn(`discarding sandbox: ${req.reason}`);
@@ -106,8 +99,7 @@ export const Session = restate.object({
     /** Stop the sandbox, delete the disk. The session refuses everything afterwards. */
     delete: async (ctx: Ctx) => {
       if ((await ctx.get("status")) !== "active") return;
-      await rejectPromptsSentBeforeNow(ctx);
-      await stopSandbox(ctx, "stopped");
+      await stopSandbox(ctx, "session deleted");
       await deleteDisk(ctx);
       ctx.set("status", "deleted");
       ctx.console.info("session deleted");
@@ -120,7 +112,7 @@ export const Session = restate.object({
       ownerId: await ctx.get("ownerId"),
       diskId: await ctx.get("diskId"),
       sandboxId: await ctx.get("sandboxId"),
-      generation: (await ctx.get("generation")) ?? 0,
+      agentUrl: await ctx.get("agentUrl"),
       currentTurn: (await ctx.get("currentTurn"))?.messageId ?? null,
     })),
   },
@@ -137,21 +129,13 @@ function markActive(ctx: Ctx, ownerId: string, diskId: string): void {
   ctx.set("status", "active");
   ctx.set("ownerId", ownerId);
   ctx.set("diskId", diskId);
-  ctx.set("generation", 0);
   ctx.console.info(`session created, disk ${diskId}`);
 }
 
-/** Throws (409) if the session is gone, or was stopped after this prompt was sent. */
-async function requireAcceptsPrompts(ctx: Ctx, promptGeneration?: number): Promise<void> {
+/** Throws (409) if the session doesn't exist or has been deleted. */
+async function requireAcceptsPrompts(ctx: Ctx): Promise<void> {
   const status = await ctx.get("status");
   if (status !== "active") throw rejected(`session is ${status ?? "unknown"}`);
-  if (promptGeneration !== undefined && promptGeneration !== (await ctx.get("generation")))
-    throw rejected("the session was stopped after this prompt was sent");
-}
-
-/** Prompts carry the generation they were sent in; bumping it rejects the ones still queued. */
-async function rejectPromptsSentBeforeNow(ctx: Ctx): Promise<void> {
-  ctx.set("generation", ((await ctx.get("generation")) ?? 0) + 1);
 }
 
 function rejected(reason: string) {
@@ -189,6 +173,7 @@ async function onTurnEnded(ctx: Ctx, event: TurnEnded): Promise<void> {
 
 async function onSandboxStopped(ctx: Ctx, event: SandboxStopped): Promise<void> {
   await sandbox(ctx, event.sandboxId).markDestroyed({ reason: event.reason }).orTimeout(timeouts.call);
+  if ((await ctx.get("sandboxId")) === event.sandboxId) forgetAgent(ctx);
 
   const turn = await ctx.get("currentTurn");
   if (turn?.sandboxId !== event.sandboxId) return; // no turn was running on it
@@ -206,14 +191,16 @@ function endTurn(ctx: Ctx, turn: Turn, outcome: TurnOutcome): void {
 
 // ------------------------------------------------------------------ the sandbox
 
-/** The session's running sandbox, or a new one booted on the session's disk. */
+/**
+ * The session's running sandbox, or a new one booted on the session's disk. Trusts the agent
+ * address it remembers rather than asking Sandbox on every prompt: a sandbox that has gone away
+ * either reported `sandbox.stopped` (which clears the address) or doesn't answer the prompt
+ * (which replaces it).
+ */
 async function liveSandbox(ctx: Ctx): Promise<LiveSandbox> {
-  const current = await ctx.get("sandboxId");
-  if (current) {
-    const vm = await sandbox(ctx, current).getStatus().orTimeout(timeouts.call);
-    if (vm.status === "running") return { sandboxId: current, agentUrl: vm.agentUrl! };
-  }
-  return startNewSandbox(ctx, current);
+  const [sandboxId, agentUrl] = [await ctx.get("sandboxId"), await ctx.get("agentUrl")];
+  if (sandboxId && agentUrl) return { sandboxId, agentUrl };
+  return startNewSandbox(ctx, sandboxId);
 }
 
 async function startNewSandbox(ctx: Ctx, previous: string | null): Promise<LiveSandbox> {
@@ -226,6 +213,7 @@ async function startNewSandbox(ctx: Ctx, previous: string | null): Promise<LiveS
   const { agentUrl } = await sandbox(ctx, sandboxId)
     .start({ diskId, mountToken, forceMount, labels: { sessionId: ctx.key } })
     .orTimeout(startCallTimeout);
+  ctx.set("agentUrl", agentUrl);
   return { sandboxId, agentUrl };
 }
 
@@ -238,6 +226,7 @@ function newSandboxId(ctx: Ctx): string {
 /** Dead or hung: make sure it's really gone; the next delivery attempt starts a new one. */
 async function replaceUnreachableSandbox(ctx: Ctx, unreachable: LiveSandbox): Promise<void> {
   ctx.console.warn(`agent on ${unreachable.sandboxId} is unreachable, replacing the VM`);
+  forgetAgent(ctx);
   await sandbox(ctx, unreachable.sandboxId).stop({ reason: "unreachable" }).orTimeout(timeouts.call + timeouts.shutdown);
 }
 
@@ -248,8 +237,14 @@ async function stopSandbox(ctx: Ctx, reason: string): Promise<void> {
 
   const sandboxId = await ctx.get("sandboxId");
   if (!sandboxId) return;
+  forgetAgent(ctx);
   await sandbox(ctx, sandboxId).stop({ reason }).orTimeout(timeouts.call + timeouts.shutdown);
   await disk(ctx, (await ctx.get("diskId"))!).release({ sandboxId }).orTimeout(timeouts.call);
+}
+
+/** The current sandbox is gone or going: the next prompt boots a new one. */
+function forgetAgent(ctx: Ctx): void {
+  ctx.clear("agentUrl");
 }
 
 /** Activity on the sandbox: push its idle shutdown back. */

@@ -1,7 +1,8 @@
 // The session proxy: the product API in front of everything. It's the only process that
 // talks to Restate's ingress. Browsers, agents and the dummy services all talk to it.
 //
-//  - browser API: create sessions, send prompts (one-way sends to Conversation), stop, delete
+//  - browser API: create sessions, send prompts (one-way sends to Conversation), delete
+//  - LLM-style API: POST a prompt and get its turn streamed back on the same response
 //  - SSE: streams the current agent's events to the browser, following it across sandboxes
 //  - lifecycle events from agents and the sandbox service → Session.onEvent
 //  - the demo page, its world view, and the control-plane log
@@ -9,10 +10,10 @@
 import fs from "node:fs";
 import type http from "node:http";
 import * as clients from "@restatedev/restate-sdk-clients";
-import { ports, timeouts, urls } from "../config.js";
-import { Router, openSse, request, sleep, withStatus } from "../lib/http.js";
+import { ports, startCallTimeout, timeouts, urls } from "../config.js";
+import { Router, openSse, readSse, request, sleep, withStatus } from "../lib/http.js";
 import { logger, type LogLine } from "../lib/log.js";
-import { Conversation } from "../restate/conversation.js";
+import { Conversation, type PromptOutcome } from "../restate/conversation.js";
 import { Disk } from "../restate/disk.js";
 import { Sandbox } from "../restate/sandbox.js";
 import { Session, type LifecycleEvent } from "../restate/session.js";
@@ -40,10 +41,10 @@ new Router()
   // browser API
   .on("POST", "/api/sessions", ({ body }) => createSession(body.sessionId ?? newId("s"), body.ownerId ?? "demo-user", body.firstPrompt && promptFrom(body.firstPrompt)))
   .on("POST", "/api/sessions/:sid/prompts", ({ params, body }) => sendPrompt(params.sid, promptFrom(body)))
+  .on("POST", "/api/sessions/:sid/messages", ({ params, body, res, raw }) => streamMessage(params.sid, promptFrom(body), res, raw))
   .on("GET", "/api/prompts/:invocationId", ({ params }) => promptOutcome(params.invocationId))
   .on("GET", "/api/sessions/:sid", ({ params }) => sessionStatus(params.sid))
   .on("GET", "/api/sessions/:sid/events", ({ params, res, raw }) => streamSession(params.sid, res, raw))
-  .on("POST", "/api/sessions/:sid/stop", ({ params }) => stopSession(params.sid))
   .on("DELETE", "/api/sessions/:sid", ({ params }) => deleteSession(params.sid))
 
   // demo
@@ -73,21 +74,23 @@ async function sendPrompt(sessionId: string, prompt: PromptText) {
   const status = await sessionStatus(sessionId);
   if (status.status !== "active") return withStatus(409, { error: `session is ${status.status}` });
 
-  const invocationId = await queuePrompt(sessionId, prompt, status.generation);
+  const { invocationId } = await queuePrompt(sessionId, prompt);
   log.info(`prompt ${prompt.messageId} queued`, sessionId);
   return withStatus(202, { sessionId, messageId: prompt.messageId, invocationId });
 }
 
 /**
- * The prompt carries the session's current generation, so a later stop rejects it.
  * Restate: one-way send through ingress. It returns once Restate has the invocation durably;
  * the idempotency key (from the client's message id) makes browser retries harmless.
  */
-async function queuePrompt(sessionId: string, prompt: PromptText, generation: number) {
-  const handle = await restate
+function queuePrompt(sessionId: string, prompt: PromptText) {
+  return restate
     .objectSendClient(Conversation, sessionId)
-    .deliver({ ...prompt, generation }, clients.rpc.sendOpts({ idempotencyKey: `prompt:${sessionId}:${prompt.messageId}` }));
-  return handle.invocationId;
+    .deliver(prompt, clients.rpc.sendOpts({ idempotencyKey: promptKey(sessionId, prompt.messageId) }));
+}
+
+function promptKey(sessionId: string, messageId: string) {
+  return `prompt:${sessionId}:${messageId}`;
 }
 
 /** The prompt's final outcome, once Conversation.deliver has finished. */
@@ -103,11 +106,6 @@ function sessionStatus(sessionId: string) {
   return session(sessionId).getStatus(opts());
 }
 
-async function stopSession(sessionId: string) {
-  await session(sessionId).stop(opts());
-  return { ok: true };
-}
-
 async function deleteSession(sessionId: string) {
   await session(sessionId).delete(opts());
   return { ok: true };
@@ -115,6 +113,130 @@ async function deleteSession(sessionId: string) {
 
 function promptFrom(body: any): PromptText {
   return { messageId: body.messageId ?? newId("m"), text: String(body.text ?? "") };
+}
+
+// ------------------------------------------------------------------ LLM-style: post a prompt, stream its turn
+
+/**
+ * POST a prompt, get its turn streamed back on the same response, ending with an `outcome` event.
+ * Safe to re-send: the prompt's idempotency key makes Restate run it once, so a re-sent POST
+ * picks the stream back up, or just gets the outcome if the turn is over.
+ */
+async function streamMessage(sessionId: string, prompt: PromptText, res: http.ServerResponse, req: http.IncomingMessage) {
+  const stream = openSse(res);
+  const callerGone = new AbortController();
+  req.on("close", () => callerGone.abort());
+
+  // Queue the prompt straight away, and meanwhile find the session's agent and check whether
+  // this is a re-send of a finished prompt. Queuing a re-send is harmless: the idempotency key
+  // runs a prompt once. A deleted or unknown session gets its rejection as the prompt's outcome.
+  const [queued, status, finished] = await Promise.all([
+    queuePrompt(sessionId, prompt),
+    orNull(sessionStatus(sessionId)),
+    storedOutcome(sessionId, prompt.messageId),
+  ]);
+  if (finished) return endWithFinishedTurn(stream, prompt.messageId, finished, status?.diskId ?? undefined);
+  const outcome = restate.result(queued);
+  if (status?.status !== "active") return endWith(stream, await outcome);
+
+  // Listening after queuing misses nothing: the agent replays the turn's events so far.
+  const events = await listenToSessionAgent(sessionId, status.agentUrl ?? null, prompt.messageId, callerGone.signal);
+
+  const turn = { sessionId, messageId: prompt.messageId };
+  const turnEnded = await relayUntilTurnEnds(turn, events, outcome, stream, callerGone.signal);
+  const result = await outcome;
+  if (!turnEnded && result.status === "completed") await sendReplyFromDisk(stream, prompt.messageId, status.diskId!);
+  endWith(stream, result);
+}
+
+/**
+ * Pass the turn's events on until `turn.ended`. If the agent goes away first (its VM died and
+ * Session is delivering to a new one), find the new agent and listen there; it replays the turn.
+ * Gives up once Restate has the prompt's outcome, e.g. a prompt rejected before reaching an agent.
+ */
+async function relayUntilTurnEnds(
+  turn: { sessionId: string; messageId: string }, events: TurnStream, outcome: Promise<PromptOutcome>, stream: SseStream, callerGone: AbortSignal,
+): Promise<boolean> {
+  let outcomeKnown = false;
+  void outcome.then(() => (outcomeKnown = true), () => (outcomeKnown = true));
+  for (;;) {
+    if (await relayTurnEvents(events, outcome, stream)) return true;
+    if (outcomeKnown || callerGone.aborted) return false;
+    const agent = await resumeSession(turn.sessionId); // waits behind Session's delivery, returns the VM running the turn
+    events = await listenToTurn(agent.agentUrl, turn.messageId, callerGone);
+  }
+}
+
+/** Relay until the agent's turn stream ends. True if it ended with `turn.ended`. */
+async function relayTurnEvents(events: TurnStream, outcome: Promise<unknown>, stream: SseStream): Promise<boolean> {
+  let turnEnded = false;
+  void outcome.catch(() => {}).then(() => sleep(outcomeGraceMs)).then(events.stop);
+  try {
+    await readSse(events.response.body!, (event, data) => {
+      stream.send(event, data);
+      if (event === "turn.ended") turnEnded = true;
+    });
+  } catch {
+    // The agent went away, or we stopped listening.
+  }
+  return turnEnded;
+}
+
+/** Once Restate has the outcome, the turn's last events are given this long to arrive. */
+const outcomeGraceMs = 500;
+
+type TurnStream = { response: Response; stop: () => void };
+
+/** Open the agent's stream of this prompt's events. Returns once the agent is listening for us. */
+function listenToTurn(agentUrl: string, messageId: string, callerGone: AbortSignal): Promise<TurnStream> {
+  const stop = new AbortController();
+  const url = `${agentUrl}/api/turns/${encodeURIComponent(messageId)}/events`;
+  return fetch(url, { signal: AbortSignal.any([callerGone, stop.signal]) }).then((response) => ({ response, stop: () => stop.abort() }));
+}
+
+/**
+ * Listen for the prompt's events on the agent Session last used. If there's none, or it doesn't
+ * answer, ask Session for a live one (Session.resume boots a VM if needed).
+ */
+async function listenToSessionAgent(sessionId: string, agentUrl: string | null, messageId: string, callerGone: AbortSignal): Promise<TurnStream> {
+  if (agentUrl) {
+    const events = await listenToTurn(agentUrl, messageId, callerGone).catch(() => null);
+    if (events?.response.ok) return events;
+  }
+  return listenToTurn((await resumeSession(sessionId)).agentUrl, messageId, callerGone);
+}
+
+async function resumeSession(sessionId: string): Promise<Agent> {
+  return session(sessionId).resume(clients.rpc.opts({ timeout: startCallTimeout }));
+}
+
+/**
+ * The prompt's outcome if its turn is already over, else null. Restate keeps the result of an
+ * invocation sent with an idempotency key, and returns it by that key.
+ */
+async function storedOutcome(sessionId: string, messageId: string): Promise<PromptOutcome | null> {
+  // The key goes into the path as it is: Restate matches it literally, without decoding it.
+  const key = promptKey(sessionId, messageId);
+  const res = await fetch(`${urls.restateIngress}/restate/invocation/Conversation/${sessionId}/deliver/${key}/output`, {
+    signal: AbortSignal.timeout(timeouts.proxy),
+  });
+  return res.ok ? res.json() : null;
+}
+
+/** The turn is long over: send its reply from the transcript, and the outcome. */
+async function endWithFinishedTurn(stream: SseStream, messageId: string, outcome: PromptOutcome, diskId?: string) {
+  if (outcome.status === "completed" && diskId) await sendReplyFromDisk(stream, messageId, diskId);
+  endWith(stream, outcome);
+}
+
+async function sendReplyFromDisk(stream: SseStream, messageId: string, diskId: string) {
+  const reply = (await readTranscript(diskId)).find((e: any) => e.type === "assistant" && e.messageId === messageId);
+  if (reply) stream.send("assistant.delta", { messageId, text: reply.text });
+}
+
+function endWith(stream: SseStream, outcome: PromptOutcome) {
+  stream.send("outcome", outcome);
+  stream.end();
 }
 
 // ------------------------------------------------------------------ SSE: follow the session's agent
@@ -145,9 +267,12 @@ async function streamSession(sessionId: string, res: http.ServerResponse, req: h
 /** The session's running agent, if it has one. */
 async function currentAgent(sessionId: string): Promise<Agent | null> {
   const status = await orNull(sessionStatus(sessionId));
-  if (!status?.sandboxId) return null;
-  const vm = await orNull(restate.objectClient(Sandbox, status.sandboxId).getStatus(opts()));
-  return vm?.status === "running" && vm.agentUrl ? { sandboxId: status.sandboxId, agentUrl: vm.agentUrl } : null;
+  return status?.sandboxId ? runningAgent(status.sandboxId) : null;
+}
+
+async function runningAgent(sandboxId: string): Promise<Agent | null> {
+  const vm = await orNull(restate.objectClient(Sandbox, sandboxId).getStatus(opts()));
+  return vm?.status === "running" && vm.agentUrl ? { sandboxId, agentUrl: vm.agentUrl } : null;
 }
 
 /** No live VM: send the conversation as it is on the disk. Returns whether it could. */

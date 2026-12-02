@@ -15,7 +15,6 @@ export type PromptOutcome =
   | { status: "aborted" | "rejected" | "failed"; reason: string };
 
 type Ctx = restate.ObjectContext;
-type QueuedPrompt = Prompt & { generation: number };
 
 // Restate: virtual object. One invocation per key at a time, in arrival order: this key's inbox
 // is the prompt queue.
@@ -23,7 +22,7 @@ export const Conversation = restate.object({
   name: "Conversation",
   handlers: {
     /** Run one turn: hand the prompt to the agent, then wait for the turn to end. */
-    deliver: async (ctx: Ctx, prompt: QueuedPrompt): Promise<PromptOutcome> => {
+    deliver: async (ctx: Ctx, prompt: Prompt): Promise<PromptOutcome> => {
       // Restate: awakeable, a durable promise with an id. Session completes it when the agent's
       // `turn.ended` arrives (or the turn is aborted).
       const turnEnded = ctx.awakeable<TurnOutcome>();
@@ -40,7 +39,7 @@ export const Conversation = restate.object({
  * Ask Session to get the prompt to an agent. Session deals with dead or hung VMs, so this
  * either starts the turn or comes back with a final outcome.
  */
-async function startTurn(ctx: Ctx, prompt: QueuedPrompt, turnToken: string): Promise<"started" | PromptOutcome> {
+async function startTurn(ctx: Ctx, prompt: Prompt, turnToken: string): Promise<"started" | PromptOutcome> {
   try {
     // Restate: a call between objects, with a timeout. Timing out stops our wait; it doesn't
     // cancel the work Session is doing.
@@ -73,7 +72,7 @@ async function giveUpOnStuckTurn(ctx: Ctx): Promise<PromptOutcome> {
 }
 
 /**
- * Completed, stopped by the user, or the VM died mid-turn. No re-runs: the next prompt gets a
+ * Completed, the session was deleted, or the VM died mid-turn. No re-runs: the next prompt gets a
  * fresh VM, and the agent marks the unfinished turn as interrupted.
  */
 function asPromptOutcome(outcome: TurnOutcome): PromptOutcome {

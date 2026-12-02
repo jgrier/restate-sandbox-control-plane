@@ -63,9 +63,28 @@ of what each object is doing.
 2. **Send ×3** while a turn runs. Each prompt's badge shows *queued* while it waits in Restate's own queue for `Conversation[session]`; they run one after another and turn *completed*.
 3. **kill -9** a sandbox mid-turn. The turn ends as *aborted: vm died* and the queue moves on: the next prompt gets a fresh VM on the same disk, and the agent marks the unfinished turn as interrupted in the transcript.
 4. **Wait 30 s**, or click **expire idle**. The VM gets its shutdown hook and is destroyed. Send another prompt: a new VM boots on the same disk, and the agent carries on the conversation.
-5. **Stop** with prompts queued. It returns at once. The turn in flight is aborted, and the queued prompts are rejected.
-6. **Delete.** The VM and the disk are removed, and the session refuses further prompts.
-7. **Restart the stack** (Ctrl-C, `npm run dev`) mid-conversation. VMs that died while the stack was down are reported, the twins catch up, and the next prompt carries on.
+5. **Delete.** The VM and the disk are removed, and the session refuses further prompts.
+6. **Restart the stack** (Ctrl-C, `npm run dev`) mid-conversation. VMs that died while the stack was down are reported, the twins catch up, and the next prompt carries on.
+
+## Streaming a prompt's turn
+
+Besides the demo page's API, the proxy has an LLM-style endpoint: POST a prompt and its turn
+streams back on the same response, as server-sent events, ending with the prompt's outcome.
+
+```bash
+curl -N -X POST localhost:3000/api/sessions/s-1/messages \
+  -H 'content-type: application/json' -d '{"messageId": "m-1", "text": "hello"}'
+```
+
+It's safe to re-send. The prompt goes to Restate with the idempotency key
+`prompt:<session>:<message>`, so it runs once however often it's posted. A re-sent POST for a turn
+that's still running picks the stream back up; for a finished turn, the proxy reads the stored
+result from Restate by that key and replies without waking a VM.
+
+The proxy queues the prompt and connects to the session's agent at the same time. It can't miss
+the first token: the agent keeps each recent turn's events and replays them to anyone who connects
+late, which also covers a VM replaced mid-delivery and a re-sent POST. The proxy holds nothing
+between requests.
 
 ## Layout
 

@@ -171,5 +171,31 @@ export function openSse(res: http.ServerResponse) {
   return {
     send: (event: string, data: unknown) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`),
     closed: () => res.destroyed || res.writableEnded,
+    end: () => res.end(),
   };
+}
+
+/** Read an SSE response body, calling `onEvent` for each event, until the stream ends. */
+export async function readSse(body: ReadableStream<Uint8Array>, onEvent: (event: string, data: any) => void) {
+  const decoder = new TextDecoder();
+  let buffer = "";
+  for await (const chunk of body) {
+    buffer += decoder.decode(chunk, { stream: true });
+    for (let end = buffer.indexOf("\n\n"); end >= 0; end = buffer.indexOf("\n\n")) {
+      const parsed = parseSseEvent(buffer.slice(0, end));
+      buffer = buffer.slice(end + 2);
+      if (parsed) onEvent(parsed.event, parsed.data);
+    }
+  }
+}
+
+/** One `event:` / `data:` block. Comment-only blocks (keep-alives) return null. */
+function parseSseEvent(block: string): { event: string; data: any } | null {
+  let event = "message";
+  let data = "";
+  for (const line of block.split("\n")) {
+    if (line.startsWith("event: ")) event = line.slice(7);
+    else if (line.startsWith("data: ")) data += line.slice(6);
+  }
+  return data ? { event, data: JSON.parse(data) } : null;
 }

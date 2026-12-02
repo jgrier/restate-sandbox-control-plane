@@ -199,15 +199,13 @@ function render() {
 
 function renderSessions(sessions) {
   $("#sessions").innerHTML = sessions.length ? `
-    <tr><th>Session</th><th>Status</th><th>Sandbox</th><th>Turn in flight</th><th>Gen</th><th></th></tr>
+    <tr><th>Session</th><th>Status</th><th>Sandbox</th><th>Turn in flight</th><th></th></tr>
     ${sessions.map((s) => `<tr class="${s.status === "deleted" ? "dim" : ""} ${s.id === selected ? "selected" : ""}">
       <td><code>${esc(s.id)}</code></td><td>${chip(s.status)}</td>
       <td><code>${esc(s.sandboxId ?? "—")}</code></td>
       <td><code>${esc(s.currentTurn ?? "—")}</code></td>
-      <td>${s.generation ?? ""}</td>
       <td><div class="actions">${s.status === "active" ? `
         <button onclick="openChat('${s.id}')">Chat</button>
-        <button class="warn" onclick="act('POST','/api/sessions/${s.id}/stop')">Stop</button>
         <button class="danger" onclick="if(confirm('Delete session and disk?'))act('DELETE','/api/sessions/${s.id}')">Delete</button>` : ""}</div></td>
     </tr>`).join("")}` : `<tr><td class="empty">No sessions yet.</td></tr>`;
 }
