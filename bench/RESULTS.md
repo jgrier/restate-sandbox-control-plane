@@ -88,18 +88,4 @@ about 12 ms from the first minute to the last.
 
 ## Running it yourself
 
-The benchmark is [`bench/ttft.js`](ttft.js). Settings are environment variables: `RATES`, `PATHS`,
-`SESSIONS`, `STEP_SECONDS`, `WARMUP_SECONDS`.
-
-```bash
-npm run bench:stack   # the stack, with an agent that answers instantly
-npm run bench         # k6 runs and a combined report
-```
-
-To run on Kubernetes against your own Restate cluster, deploy the stack with
-[`deploy/deploy-stack.sh`](../deploy/deploy-stack.sh) (it takes your image and Restate's addresses),
-then start k6 with [`deploy/run-k6.sh`](../deploy/run-k6.sh). For example:
-
-```bash
-SESSIONS=100 RATES=100 PATHS=restate STEP_SECONDS=600 WARMUP_SECONDS=30 deploy/run-k6.sh
-```
+See [README.md](README.md): on a laptop, or on Kubernetes against your own Restate cluster.
