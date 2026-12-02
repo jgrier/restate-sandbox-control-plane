@@ -6,6 +6,8 @@
   "type": "module",
   "scripts": {
     "dev": "tsx src/dev.ts",
+    "bench:stack": "BENCH_ROUTES=1 IDLE_TIMEOUT_MS=3600000 TURN_DELAY_MS=0 TOOL_DELAY_MS=0 tsx src/dev.ts",
+    "bench": "bench/run.sh",
     "reset": "rm -rf data",
     "typecheck": "tsc -p ."
   },

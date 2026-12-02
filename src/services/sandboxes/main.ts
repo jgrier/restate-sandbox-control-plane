@@ -9,7 +9,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
-import { dataDir, ports, timeouts, urls } from "../../config.js";
+import { advertisedHost, dataDir, ports, timeouts, urls } from "../../config.js";
 import { HttpError, Router, deliverWebhook, request, sleep } from "../../lib/http.js";
 import { logger } from "../../lib/log.js";
 
@@ -111,7 +111,7 @@ function killSandbox(id: string) {
 async function bootVm(req: CreateRequest) {
   const id = req.clientToken;
   const port = await freePort();
-  const url = `http://localhost:${port}`;
+  const url = `http://${advertisedHost}:${port}`;
   db.prepare("insert into sandboxes values (?, ?, ?, null, ?, ?, 'starting', null, null, ?, null)").run(
     id, JSON.stringify(req.labels ?? {}), req.disk.diskId, port, url, Date.now());
   log.info(`booting VM (disk ${req.disk.diskId}${req.disk.force ? ", forced mount" : ""})`, id);

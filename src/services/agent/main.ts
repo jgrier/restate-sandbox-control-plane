@@ -7,7 +7,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { turnDelayMs, urls } from "../../config.js";
+import { toolDelayMs, turnDelayMs, urls } from "../../config.js";
 import { HttpError, Router, deliverWebhook, openSse, request, sleep } from "../../lib/http.js";
 import { logger } from "../../lib/log.js";
 
@@ -54,6 +54,7 @@ new Router()
   .on("POST", "/api/prompt", ({ body }) => prompt(body.messageId, body.text))
   .on("GET", "/api/events", ({ res }) => streamEvents(res))
   .on("GET", "/api/turns/:messageId/events", ({ params, res }) => streamTurn(params.messageId, res))
+  .on("POST", "/api/turns", ({ body, res }) => promptAndStream(body.messageId, body.text, res))
   .on("POST", "/api/shutdown", () => shutdown())
   .listen(Number(process.env.PORT))
   .then(() => log.info(`agent up, disk mounted, ${transcript.length} transcript entries`, sandboxId));
@@ -112,6 +113,16 @@ function streamTurn(messageId: string, res: Parameters<typeof openSse>[0]) {
   res.on("close", () => log.listeners.delete(stream));
 }
 
+/** LLM-style: take the prompt and stream its turn back on the same response. */
+function promptAndStream(messageId: string, text: string, res: Parameters<typeof openSse>[0]) {
+  streamTurn(messageId, res); // listening first, so the turn's first event can't be missed
+  try {
+    prompt(messageId, text);
+  } catch (e) {
+    res.end(`event: error\ndata: ${JSON.stringify({ error: String((e as Error).message) })}\n\n`);
+  }
+}
+
 /** Graceful shutdown hook: stop taking prompts, flush, unmount. */
 async function shutdown() {
   shuttingDown = true;
@@ -151,7 +162,7 @@ async function countWordsTool(messageId: string, text: string) {
   const callId = randomUUID().slice(0, 8);
   append({ type: "tool_call", messageId, callId, name: "count_words", args: { text }, at: Date.now() });
   broadcast("tool.started", { messageId, callId, name: "count_words" });
-  await sleep(1_500);
+  if (toolDelayMs > 0) await sleep(toolDelayMs);
   const words = text.trim().split(/\s+/).filter(Boolean).length;
   append({ type: "tool_result", messageId, callId, result: `${words} words`, at: Date.now() });
   broadcast("tool.finished", { messageId, callId, result: `${words} words` });
@@ -161,7 +172,7 @@ async function countWordsTool(messageId: string, text: string) {
 async function streamWords(messageId: string, text: string) {
   for (const word of text.split(" ")) {
     broadcast("assistant.delta", { messageId, text: word + " " });
-    await sleep(turnDelayMs);
+    if (turnDelayMs > 0) await sleep(turnDelayMs);
   }
   return text;
 }

@@ -1,0 +1,54 @@
+# The benchmark stack on Kubernetes, against an existing Restate cluster. Apply it with
+# deploy/deploy-stack.sh, which fills in the image and the Restate addresses.
+# Runs on nodes labelled workload=ttft-bench. The agents are child processes of this pod, as on a
+# laptop; they advertise the pod's IP so the proxy and k6 can reach them.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ttft-bench
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: stack
+  namespace: ttft-bench
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector:
+    matchLabels: { app: stack }
+  template:
+    metadata:
+      labels: { app: stack }
+    spec:
+      nodeSelector: { workload: ttft-bench }
+      tolerations:
+        - { key: workload, value: ttft-bench, effect: NoSchedule }
+      containers:
+        - name: stack
+          image: IMAGE_VALUE
+          env:
+            - name: ADVERTISED_HOST
+              valueFrom: { fieldRef: { fieldPath: status.podIP } }
+            - { name: RESTATE_INGRESS_URL, value: "RESTATE_INGRESS_VALUE" }
+            - { name: RESTATE_ADMIN_URL, value: "RESTATE_ADMIN_VALUE" }
+          ports:
+            - { name: proxy, containerPort: 3000 }
+            - { name: sandboxes, containerPort: 3001 }
+            - { name: services, containerPort: 9080 }
+          readinessProbe:
+            httpGet: { path: /, port: proxy }
+            periodSeconds: 5
+          resources:
+            requests: { cpu: "6", memory: 12Gi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: stack
+  namespace: ttft-bench
+spec:
+  selector: { app: stack }
+  ports:
+    - { name: proxy, port: 3000 }
+    - { name: sandboxes, port: 3001 }

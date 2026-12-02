@@ -1,0 +1,44 @@
+# One k6 run of bench/ttft.js against the stack, on the benchmark node the stack isn't on.
+# The script comes from the `ttft-script` ConfigMap (deploy/run-k6.sh creates it); results print to
+# the pod's log. Settings below are the script's environment variables.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: k6
+  namespace: ttft-bench
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels: { app: k6 }
+    spec:
+      restartPolicy: Never
+      nodeSelector: { workload: ttft-bench }
+      tolerations:
+        - { key: workload, value: ttft-bench, effect: NoSchedule }
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector: { matchLabels: { app: stack } }
+              topologyKey: kubernetes.io/hostname
+      containers:
+        - name: k6
+          image: grafana/k6:2.3.0
+          args: ["run", "--quiet", "/scripts/ttft.js"]
+          env:
+            - { name: PROXY_URL, value: "http://stack:3000" }
+            - { name: SANDBOXES_URL, value: "http://stack:3001" }
+            - { name: RESULTS_FILE, value: "/tmp/ttft.json" }
+            - { name: SESSIONS, value: "SESSIONS_VALUE" }
+            - { name: RATES, value: "RATES_VALUE" }
+            - { name: STEP_SECONDS, value: "STEP_VALUE" }
+            - { name: WARMUP_SECONDS, value: "WARMUP_VALUE" }
+            - { name: PATHS, value: "PATHS_VALUE" }
+            - { name: PRINT_JSON, value: "1" }
+          volumeMounts:
+            - { name: scripts, mountPath: /scripts }
+          resources:
+            requests: { cpu: "6", memory: 8Gi }
+      volumes:
+        - name: scripts
+          configMap: { name: ttft-script }

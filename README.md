@@ -86,6 +86,44 @@ the first token: the agent keeps each recent turn's events and replays them to a
 late, which also covers a VM replaced mid-delivery and a re-sent POST. The proxy holds nothing
 between requests.
 
+## Benchmark: time to first token
+
+```bash
+npm run bench:stack   # the stack, with an agent that answers instantly
+npm run bench         # in a second terminal; needs k6 (brew install k6)
+```
+
+[`bench/ttft.js`](bench/ttft.js) is a [k6](https://k6.io) script; it uses the
+[xk6-sse](https://github.com/phymbert/xk6-sse) extension, which k6 fetches by itself. The agent
+has no delays in this mode, so everything measured is control-plane and network time. Every path
+is one POST whose response streams the turn back, timed from sending to the first token:
+
+| Path | Route | Isolates |
+|---|---|---|
+| **direct** | client → agent | the floor: HTTP to the agent and back |
+| **proxy** | client → proxy → agent, no Restate | the proxy hop (a route only `bench:stack` turns on) |
+| **restate** | client → proxy → Restate → agent | the product path |
+
+Restate's cost is restate minus proxy; the proxy's is proxy minus direct. Results from a run on a
+three-zone Restate cluster, and how to run it on Kubernetes, are in
+[`bench/RESULTS.md`](bench/RESULTS.md).
+
+Each step runs one path at one rate as an open-loop arrival rate: k6 starts prompts on a fixed
+schedule whatever happened to earlier ones. Every virtual user owns one warm session, so a
+session never has two prompts in flight; when all of them are busy, k6 drops the arrival and the
+report counts it. Each step has an uncounted warm-up, and the whole run repeats (3 times by
+default) so the report can show how much results vary. While k6 runs, every process's CPU is
+sampled once a second.
+
+Settings are environment variables: `RATES` (prompts per second, default `10,25,50,100,200`),
+`SESSIONS` (100), `STEP_SECONDS` (30), `WARMUP_SECONDS` (5), `PATHS` (all three) and `REPEATS`
+(3). The report prints each path's percentiles, what the proxy and Restate add, and the average
+CPU per process; it and the raw k6 results are saved to `data/bench/<timestamp>/`.
+
+The stack runs `restate-server` with its default, durable settings. Restate syncs its log to disk
+on every write, so the disk matters: a full sync on a Mac takes a few milliseconds, against well
+under one on a typical Linux server SSD. Compare numbers from the same kind of machine.
+
 ## Layout
 
 ```
@@ -95,4 +133,5 @@ src/services/     dummy sandbox service, dummy disk service, fake agent
 src/proxy/        session proxy and the demo page
 src/config.ts     ports and every timeout (each wait in the system has one)
 src/dev.ts        starts the stack
+bench/            the time-to-first-token benchmark (k6), and src/bench/ its report
 ```

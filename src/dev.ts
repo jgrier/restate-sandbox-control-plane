@@ -5,7 +5,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
-import { dataDir, ports, urls } from "./config.js";
+import { dataDir, externalRestate, urls } from "./config.js";
 import { request, sleep } from "./lib/http.js";
 
 // Demo-friendly timers, unless set explicitly.
@@ -26,7 +26,7 @@ printWelcome();
 
 function startAllProcesses() {
   fs.mkdirSync(logDir, { recursive: true });
-  start("restate", "restate-server", ["--base-dir", path.join(dataDir, "restate"), "--no-logo"]);
+  if (!externalRestate) start("restate", "restate-server", ["--base-dir", path.join(dataDir, "restate"), "--no-logo"]);
   start("disks", ...typescript("src/services/disks/main.ts"));
   start("sandboxes", ...typescript("src/services/sandboxes/main.ts"));
   start("services", ...typescript("src/restate/index.ts"));
@@ -44,7 +44,7 @@ async function waitUntilEverythingIsUp() {
 async function registerServicesWithRestate() {
   for (let attempt = 1; ; attempt++) {
     try {
-      await request("POST", `${urls.restateAdmin}/deployments`, { uri: `http://localhost:${ports.services}`, force: true });
+      await request("POST", `${urls.restateAdmin}/deployments`, { uri: urls.services, force: true });
       return;
     } catch (e) {
       if (attempt === 50) throw e;

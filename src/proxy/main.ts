@@ -10,7 +10,7 @@
 import fs from "node:fs";
 import type http from "node:http";
 import * as clients from "@restatedev/restate-sdk-clients";
-import { ports, startCallTimeout, timeouts, urls } from "../config.js";
+import { benchRoutes, ports, startCallTimeout, timeouts, urls } from "../config.js";
 import { Router, openSse, readSse, request, sleep, withStatus } from "../lib/http.js";
 import { logger, type LogLine } from "../lib/log.js";
 import { Conversation, type PromptOutcome } from "../restate/conversation.js";
@@ -46,6 +46,9 @@ new Router()
   .on("GET", "/api/sessions/:sid", ({ params }) => sessionStatus(params.sid))
   .on("GET", "/api/sessions/:sid/events", ({ params, res, raw }) => streamSession(params.sid, res, raw))
   .on("DELETE", "/api/sessions/:sid", ({ params }) => deleteSession(params.sid))
+
+  // benchmark only: the proxy hop without Restate
+  .on("POST", "/bench/agent-turns", ({ body, res, raw }) => relayStraightToAgent(body, res, raw))
 
   // demo
   .on("GET", "/api/world", () => world())
@@ -237,6 +240,32 @@ async function sendReplyFromDisk(stream: SseStream, messageId: string, diskId: s
 function endWith(stream: SseStream, outcome: PromptOutcome) {
   stream.send("outcome", outcome);
   stream.end();
+}
+
+// ------------------------------------------------------------------ benchmark: the proxy without Restate
+
+/**
+ * The same proxy hop as /messages, minus Restate: POST the prompt straight to the given agent and
+ * relay its turn. The benchmark compares the two to tell the proxy's cost from Restate's.
+ */
+async function relayStraightToAgent(body: { agentUrl: string } & PromptText, res: http.ServerResponse, req: http.IncomingMessage) {
+  if (!benchRoutes || !/^http:\/\/[\w.-]+:\d+$/.test(body.agentUrl)) return withStatus(404, { error: "not found" });
+  const stream = openSse(res);
+  const callerGone = new AbortController();
+  req.on("close", () => callerGone.abort());
+
+  const upstream = await fetch(`${body.agentUrl}/api/turns`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ messageId: body.messageId, text: body.text }),
+    signal: callerGone.signal,
+  });
+  let turnEnded = false;
+  await readSse(upstream.body!, (event, data) => {
+    stream.send(event, data);
+    if (event === "turn.ended") turnEnded = true;
+  });
+  endWith(stream, turnEnded ? { status: "completed" } : { status: "failed", reason: "the agent's stream ended early" });
 }
 
 // ------------------------------------------------------------------ SSE: follow the session's agent
